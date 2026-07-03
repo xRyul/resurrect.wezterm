@@ -1,26 +1,218 @@
 # resurrect.wezterm — Pi-aware fork
 
-This fork builds on the original `MLFlexer/resurrect.wezterm` plugin and keeps the upstream save/restore workflow, while adding restore metadata for panes that need more than plain text replay.
+This is a fork of [`MLFlexer/resurrect.wezterm`](https://github.com/MLFlexer/resurrect.wezterm) for a WezTerm setup that uses Pi agent sessions and long-running shell commands.
 
-## Differences from upstream main
+The original plugin already does the base job well: it saves workspaces, windows, tabs, pane layout, working directories, and visible terminal text into JSON, then rebuilds that shape later.
 
-- Adds Pi-aware pane restore metadata. Saved panes can restore agent sessions with `pi --jump <session-id>:<leaf-id>` when matching runtime metadata is available.
-- Adds a fallback parser for Pi footer text in saved pane output, so older saved panes can still be restored when runtime metadata is missing.
-- Adds active shell-command restore metadata. Panes with tracked active commands can rerun the recorded command on restore.
-- Preserves upstream behavior as fallback: if no Pi or shell-command metadata is available, restore continues through the original alt-screen and visible-text paths.
-- Adds support for restoring custom tab background colors via `custom_background` metadata when the WezTerm config saves that field.
-- Keeps local-development reloads predictable by allowing configs to reload `resurrect.*` modules from a local checkout instead of stale plugin-cache modules.
+This fork keeps that workflow. The main difference is that a pane can also save a small "restore command". When a pane represents something that cannot be restored by replaying old terminal text, the fork can restore it by running that command instead.
 
-## Compatibility notes
+In practice:
 
-- This fork expects local runtime metadata producers for Pi/session restore and shell-command restore. Without those files, it behaves like upstream for pane restoration.
-- Saved state is still plaintext JSON and may contain terminal output, commands, paths, and other sensitive data.
-- Restoring active commands intentionally reruns commands. Do not restore untrusted state files.
+- Normal shell panes still restore like the original plugin.
+- Pi agent panes can resume with `pi --jump <session-id>:<leaf-id>`.
+- Panes with a tracked active shell command can rerun that command.
+- If no extra metadata is found, the fork falls back to the original resurrect behavior.
 
-The original upstream README is preserved below for the base plugin documentation.
+## What changed from the original project?
+
+| Area | Original `MLFlexer/resurrect.wezterm` | This fork |
+| --- | --- | --- |
+| Pane restore | Recreates the pane and restores alt-screen processes or visible text. | First checks for pane restore metadata. If metadata exists, it sends the saved command to the pane. If not, it uses the original restore path. |
+| Pi sessions | No Pi-specific handling. | Saves enough information to resume a Pi session with `pi --jump <session-id>:<leaf-id>`. |
+| Older Pi panes | Not supported. | Can parse the latest Pi footer from saved pane text when no runtime metadata file is available. |
+| Active commands | Does not know whether a shell command is currently running. | Can read an external active-command registry and rerun that command during restore. |
+| Tab colors | Does not save custom tab background metadata. | Saves `custom_background` when your WezTerm config already tracks tab backgrounds in `wezterm.GLOBAL`. |
+| Empty windows | May try to save or restore windows with no useful pane payload. | Skips window states that do not contain restorable pane data. |
+| Local development | Uses the plugin path helper from the original project. | Uses an explicit local checkout path from `wezterm.GLOBAL.resurrect_local_plugin_dir` or `WEZTERM_RESURRECT_PLUGIN_DIR`, so config reloads can use local `resurrect.*` modules instead of stale cache copies. |
+
+## Restore order
+
+For each pane, the first matching option wins:
+
+1. **Live Pi metadata** — if a runtime file exists for the pane TTY and its recorded process is still alive, restore with its `jumpCommand`, usually `pi --jump <session-id>:<leaf-id>`.
+2. **Active shell command metadata** — if a shell-command file says the pane is active, rerun the recorded command.
+3. **Pi footer text** — if no runtime file exists, scan the saved pane text for the latest `<session-id>:<leaf-id>` pair and run `pi --jump` for it.
+4. **Original alt-screen restore** — if the pane was in the alternate screen, rerun the saved foreground process command.
+5. **Original visible-text restore** — otherwise inject the saved terminal text.
+
+You can still use this fork without Pi or shell tracking. If the metadata files are missing, it behaves like the original plugin for pane restoration.
+
+## Use this fork in your WezTerm config
+
+This fork expects to know where the checkout lives on disk. Clone it, then load it with a `file://` plugin URL and set the same path in `wezterm.GLOBAL`:
+
+```lua
+local wezterm = require("wezterm")
+
+local resurrect_dir = "/absolute/path/to/resurrect.wezterm"
+wezterm.GLOBAL.resurrect_local_plugin_dir = resurrect_dir
+
+local resurrect = wezterm.plugin.require("file://" .. resurrect_dir)
+```
+
+You can use an environment variable instead of `wezterm.GLOBAL`; just load the plugin from the same path:
+
+```sh
+export WEZTERM_RESURRECT_PLUGIN_DIR=/absolute/path/to/resurrect.wezterm
+```
+
+```lua
+local resurrect_dir = os.getenv("WEZTERM_RESURRECT_PLUGIN_DIR")
+local resurrect = wezterm.plugin.require("file://" .. resurrect_dir)
+```
+
+The important restore option is `on_pane_restore = resurrect.tab_state.default_on_pane_restore`. That is the function that understands this fork's Pi and shell-command metadata.
+
+A minimal save/restore setup looks like this. Add these entries to your existing `config.keys`:
+
+```lua
+local wezterm = require("wezterm")
+local resurrect_dir = "/absolute/path/to/resurrect.wezterm"
+
+wezterm.GLOBAL.resurrect_local_plugin_dir = resurrect_dir
+local resurrect = wezterm.plugin.require("file://" .. resurrect_dir)
+
+local function restore_opts()
+  return {
+    relative = true,
+    restore_text = true,
+    on_pane_restore = resurrect.tab_state.default_on_pane_restore,
+  }
+end
+
+config.keys = {
+  -- ...your existing keys...
+  {
+    key = "s",
+    mods = "CTRL|CMD",
+    action = wezterm.action_callback(function()
+      resurrect.state_manager.save_state(resurrect.workspace_state.get_workspace_state())
+    end),
+  },
+  {
+    key = "r",
+    mods = "CTRL|CMD",
+    action = wezterm.action_callback(function(win, pane)
+      resurrect.fuzzy_loader.fuzzy_load(win, pane, function(id)
+        local state_type = id:match("^([^/]+)")
+        local name = id:match("([^/]+)$"):match("(.+)%..+$")
+        local opts = restore_opts()
+
+        if state_type == "workspace" then
+          resurrect.workspace_state.restore_workspace(
+            resurrect.state_manager.load_state(name, "workspace"),
+            opts
+          )
+        elseif state_type == "window" then
+          resurrect.window_state.restore_window(
+            pane:window(),
+            resurrect.state_manager.load_state(name, "window"),
+            opts
+          )
+        elseif state_type == "tab" then
+          resurrect.tab_state.restore_tab(
+            pane:tab(),
+            resurrect.state_manager.load_state(name, "tab"),
+            opts
+          )
+        end
+      end)
+    end),
+  },
+}
+```
+
+If you are editing this plugin locally and WezTerm keeps using an old module, clear the loaded `resurrect` modules before requiring the plugin again:
+
+```lua
+for name in pairs(package.loaded) do
+  if name == "resurrect" or name:match("^resurrect%.") then
+    package.loaded[name] = nil
+  end
+end
+```
+
+## Optional metadata files
+
+The plugin reads metadata from files keyed by the pane TTY. The TTY key removes a leading `/dev/`, replaces non-filename characters with `_`, and trims extra `_` characters. For example:
+
+- `/dev/ttys003` becomes `ttys003`
+- `/dev/pts/4` becomes `pts_4`
+
+### Pi session metadata
+
+Pi restore metadata is read from:
+
+```text
+~/.pi/agent/logs/pi-jump-tree/runtime/by-tty/<tty-key>.json
+```
+
+Expected shape:
+
+```json
+{
+  "tty": "/dev/ttys003",
+  "pid": 12345,
+  "jumpCommand": "pi --jump <session-id>:<leaf-id>",
+  "sessionId": "<session-id>",
+  "leafId": "<leaf-id>"
+}
+```
+
+The `pid` must still be alive. This is intentional: stale Pi registry files should not restore an old session by accident.
+
+If this file is missing, the fork can still recover some Pi panes by reading the saved terminal text and looking for a Pi footer that contains `<session-id>:<leaf-id>`.
+
+### Active shell command metadata
+
+Shell command restore is read from:
+
+```text
+~/.config/terminal-session/commands/by-tty/<tty-key>.json
+```
+
+Expected shape:
+
+```json
+{
+  "active": true,
+  "command": "npm run dev"
+}
+```
+
+Your shell integration should write `active: true` when a command starts and mark it inactive, or remove the file, when the prompt returns. In zsh this usually means writing the file in `preexec` and clearing it in `precmd`. The plugin does not create this file for you.
+
+Be careful with this feature: restoring the pane sends the saved command into the shell and presses Enter.
+
+## Custom tab backgrounds
+
+This fork can save and restore custom tab background metadata, but it does not decide how your tabs should look. Your WezTerm config still owns the UI.
+
+If your config stores tab colors here:
+
+```lua
+wezterm.GLOBAL.tab_backgrounds = wezterm.GLOBAL.tab_backgrounds or {}
+wezterm.GLOBAL.tab_backgrounds_by_title = wezterm.GLOBAL.tab_backgrounds_by_title or {}
+```
+
+then this fork saves the current value as `custom_background` and writes it back after restore using the new tab ID and the tab title. This helps when WezTerm gives restored tabs different IDs.
+
+## Save names and overwrites
+
+- Saving a workspace under its current workspace name overwrites that workspace save file.
+- Saving with a custom name writes `state/workspace/<name>.json` and overwrites that name if you reuse it.
+- Use timestamped names such as `main-2026-07-02` if you want snapshots instead of overwrites.
+
+## Compatibility and safety notes
+
+- The Pi and shell-command features are optional. Without their metadata files, pane restore falls back to the original behavior.
+- Saved state is still plaintext JSON unless you enable the original plugin's encryption support. It may contain terminal output, commands, paths, and secrets.
+- Restoring active commands intentionally runs commands from the saved state. Do not restore state files you do not trust.
+
+The original README is preserved below for the base plugin documentation.
 
 <details>
-<summary>Original upstream README</summary>
+<summary>Original README from `MLFlexer/resurrect.wezterm` (kept for reference)</summary>
 
 ---
 
