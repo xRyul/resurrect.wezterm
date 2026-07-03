@@ -1,19 +1,23 @@
 local wezterm = require("wezterm") --[[@as Wezterm]] --- this type cast invokes the LSP module for Wezterm
-local dev = wezterm.plugin.require("https://github.com/chrisgve/dev.wezterm")
 
 local pub = {}
 
 --- checks if the user is on windows
 local is_windows = wezterm.target_triple == "x86_64-pc-windows-msvc"
 local separator = is_windows and "\\" or "/"
+local plugin_path = wezterm.GLOBAL.resurrect_local_plugin_dir or os.getenv("WEZTERM_RESURRECT_PLUGIN_DIR")
+if plugin_path then
+    package.path = table.concat({
+        plugin_path .. separator .. "plugin" .. separator .. "?.lua",
+        plugin_path .. separator .. "plugin" .. separator .. "?" .. separator .. "init.lua",
+        package.path,
+    }, ";")
+end
 
 local function init()
-	-- enable_sub_modules()
-	local opts = {
-		auto = true,
-		keywords = { "github", "MLFlexer", "resurrect", "wezterm" },
-	}
-	local plugin_path = dev.setup(opts)
+	if not plugin_path then
+		error("Could not determine resurrect.wezterm plugin path")
+	end
 
 	require("resurrect.state_manager").change_state_save_dir(plugin_path .. separator .. "state" .. separator)
 

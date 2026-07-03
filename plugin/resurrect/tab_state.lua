@@ -2,6 +2,61 @@ local wezterm = require("wezterm") --[[@as Wezterm]] --- this type cast invokes 
 local pane_tree_mod = require("resurrect.pane_tree")
 local pub = {}
 
+local function ensure_tab_background_maps()
+    wezterm.GLOBAL.tab_backgrounds = wezterm.GLOBAL.tab_backgrounds or {}
+    wezterm.GLOBAL.tab_backgrounds_by_title = wezterm.GLOBAL.tab_backgrounds_by_title or {}
+    return wezterm.GLOBAL.tab_backgrounds, wezterm.GLOBAL.tab_backgrounds_by_title
+end
+
+local function tab_title(tab)
+    if not tab or not tab.get_title then
+        return nil
+    end
+
+    local ok, title = pcall(function()
+        return tab:get_title()
+    end)
+    if not ok or title == nil or title == "" then
+        return nil
+    end
+
+    return title
+end
+
+local function tab_background_for(tab)
+    local backgrounds, backgrounds_by_title = ensure_tab_background_maps()
+    local id_background = backgrounds[tostring(tab:tab_id())]
+    if id_background ~= nil then
+        return id_background
+    end
+
+    local title = tab_title(tab)
+    if title then
+        return backgrounds_by_title[title]
+    end
+
+    return nil
+end
+
+local function restore_tab_background(tab, tab_state)
+    local backgrounds, backgrounds_by_title = ensure_tab_background_maps()
+    local tab_id = tostring(tab:tab_id())
+    local title = tab_title(tab)
+    local background = tab_state.custom_background
+
+    if type(background) == "string" and background ~= "" then
+        backgrounds[tab_id] = background
+        if title then
+            backgrounds_by_title[title] = background
+        end
+    else
+        backgrounds[tab_id] = nil
+        if title then
+            backgrounds_by_title[title] = nil
+        end
+    end
+end
+
 ---Function used to split panes when mapping over the pane_tree
 ---@param opts restore_opts
 ---@return fun(acc: {active_pane: Pane, is_zoomed: boolean}, pane_tree: pane_tree): {active_pane: Pane, is_zoomed: boolean}
@@ -70,6 +125,7 @@ function pub.get_tab_state(tab)
 
 	local tab_state = {
 		title = tab:get_title(),
+		custom_background = tab_background_for(tab),
 		is_zoomed = is_zoomed(),
 		pane_tree = pane_tree_mod.create_pane_tree(panes),
 	}
@@ -114,6 +170,8 @@ function pub.restore_tab(tab, tab_state, opts)
 		tab:set_title(tab_state.title)
 	end
 
+    restore_tab_background(tab, tab_state)
+
 	local acc = pane_tree_mod.fold(tab_state.pane_tree, { is_zoomed = false }, make_splits(opts))
 	acc.active_pane:activate()
 	wezterm.emit("resurrect.tab_state.restore_tab.finished")
@@ -148,6 +206,16 @@ end
 ---@param pane_tree pane_tree
 function pub.default_on_pane_restore(pane_tree)
 	local pane = pane_tree.pane
+
+	local restore = pane_tree.restore
+	if (not restore or type(restore.command) ~= "string" or restore.command == "") and pane_tree.text then
+		restore = pane_tree_mod.pi_restore_metadata_from_text(pane_tree.text)
+	end
+
+	if restore and type(restore.command) == "string" and restore.command ~= "" then
+		pane:send_text(restore.command .. "\r\n")
+		return
+	end
 
 	-- Spawn process if using alt screen, otherwise restore text
 	if pane_tree.alt_screen_active then

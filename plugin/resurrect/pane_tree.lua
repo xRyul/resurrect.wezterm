@@ -1,5 +1,6 @@
 local wezterm = require("wezterm") --[[@as Wezterm]] --- this type cast invokes the LSP module for Wezterm
 local utils = require("resurrect.utils")
+local file_io = require("resurrect.file_io")
 
 ---@class pane_tree_module
 ---@field max_nlines integer
@@ -8,8 +9,175 @@ pub.max_nlines = 3500
 
 ---@alias Pane any
 ---@alias PaneInformation {left: integer, top: integer, height: integer, width: integer}
----@alias pane_tree {left: integer, top: integer, height: integer, width: integer, bottom: pane_tree?, right: pane_tree?, text: string, cwd: string, domain?: string, process?: local_process_info?, pane: Pane?, is_active: boolean, is_zoomed: boolean, alt_screen_active: boolean}
+---@alias pane_tree {left: integer, top: integer, height: integer, width: integer, bottom: pane_tree?, right: pane_tree?, text: string, cwd: string, domain?: string, process?: local_process_info?, pane: Pane?, is_active: boolean, is_zoomed: boolean, alt_screen_active: boolean, tty?: string, restore?: restore_metadata}
 ---@alias local_process_info {name: string, argv: string[], cwd: string, executable: string}
+---@alias restore_metadata {type: "pi-jump"|"shell-command", command: string, sessionId?: string, leafId?: string, source?: string}
+
+local function home_dir()
+    return os.getenv("HOME") or ""
+end
+
+local function path_join(...)
+    return table.concat({ ... }, utils.separator)
+end
+
+local function sanitize_registry_key(value)
+    if not value or value == "" then
+        return "unknown"
+    end
+
+    local key = value:gsub("^/dev/", "")
+    key = key:gsub("[^%w%._%-]+", "_"):gsub("^_+", ""):gsub("_+$", "")
+    if key == "" then
+        return "unknown"
+    end
+    return key
+end
+
+local function load_json_quietly(path)
+    local ok, json = pcall(file_io.load_json, path)
+    if not ok then
+        return nil
+    end
+    return json
+end
+
+local function process_is_alive(pid)
+    if type(pid) ~= "number" then
+        return false
+    end
+
+    local ok, exit_type, code = os.execute("kill -0 " .. tostring(pid) .. " >/dev/null 2>&1")
+    return ok == true or ok == 0 or code == 0 or (exit_type == "exit" and ok == true)
+end
+
+local function registry_matches_live_tty(registry, tty)
+    if type(registry) ~= "table" then
+        return false
+    end
+
+    if type(registry.tty) == "string" and registry.tty ~= tty then
+        return false
+    end
+
+    return process_is_alive(registry.pid)
+end
+
+local function strip_terminal_escapes(text)
+    if type(text) ~= "string" or text == "" then
+        return ""
+    end
+
+    local cleaned = text
+    cleaned = cleaned:gsub("\27%][^\7]*\7", "")
+    cleaned = cleaned:gsub("\27%][^\27]*\27\\", "")
+    cleaned = cleaned:gsub("\27%[[%d;:%?]*[ -/]*[@-~]", "")
+    cleaned = cleaned:gsub("\27%([A-Za-z0-9]", "")
+    cleaned = cleaned:gsub("\27[@-~]", "")
+    return cleaned
+end
+
+function pub.pi_restore_metadata_from_text(text)
+    local cleaned = strip_terminal_escapes(text)
+    local session_id = nil
+    local leaf_id = nil
+
+    for matched_session_id, matched_leaf_id in cleaned:gmatch(
+        "(%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x):(%x%x%x%x%x%x%x%x)"
+    ) do
+        session_id = matched_session_id
+        leaf_id = matched_leaf_id
+    end
+
+    if not session_id or not leaf_id then
+        return nil
+    end
+
+    local jump_target = session_id .. ":" .. leaf_id
+    return {
+        type = "pi-jump",
+        command = "pi --jump " .. jump_target,
+        sessionId = session_id,
+        leafId = leaf_id,
+        source = "pi-footer-text",
+    }
+end
+
+local function get_pane_tty_name(pane)
+    if not pane or not pane.get_tty_name then
+        return nil
+    end
+
+    local ok, tty = pcall(function()
+        return pane:get_tty_name()
+    end)
+    if not ok or not tty or tty == "" then
+        return nil
+    end
+    return tty
+end
+
+local function pi_registry_path_for_tty(tty)
+    return path_join(
+        home_dir(),
+        ".pi",
+        "agent",
+        "logs",
+        "pi-jump-tree",
+        "runtime",
+        "by-tty",
+        sanitize_registry_key(tty) .. ".json"
+    )
+end
+
+local function shell_command_path_for_tty(tty)
+    return path_join(
+        home_dir(),
+        ".config",
+        "terminal-session",
+        "commands",
+        "by-tty",
+        sanitize_registry_key(tty) .. ".json"
+    )
+end
+
+local function pi_restore_metadata(tty)
+    local registry = load_json_quietly(pi_registry_path_for_tty(tty))
+    if not registry_matches_live_tty(registry, tty) then
+        return nil
+    end
+    if not registry or type(registry.jumpCommand) ~= "string" or registry.jumpCommand == "" then
+        return nil
+    end
+
+    return {
+        type = "pi-jump",
+        command = registry.jumpCommand,
+        sessionId = registry.sessionId,
+        leafId = registry.leafId,
+        source = "pi-jump-tree",
+    }
+end
+
+local function shell_restore_metadata(tty)
+    local command_state = load_json_quietly(shell_command_path_for_tty(tty))
+    if not command_state or command_state.active ~= true then
+        return nil
+    end
+    if type(command_state.command) ~= "string" or command_state.command == "" then
+        return nil
+    end
+
+    return {
+        type = "shell-command",
+        command = command_state.command,
+        source = "terminal-session",
+    }
+end
+
+local function restore_metadata_for_tty(tty)
+    return pi_restore_metadata(tty) or shell_restore_metadata(tty)
+end
 
 ---compare function returns true if a is more left than b
 ---@param a PaneInformation
@@ -91,6 +259,12 @@ local function insert_panes(root, panes)
 			end
 		end
 
+		local tty = get_pane_tty_name(root.pane)
+		if tty then
+			root.tty = tty
+			root.restore = restore_metadata_for_tty(tty)
+		end
+
 		if domain == "local" then
 			-- pane:inject_output() is unavailable for non-local domains,
 			-- only saving local scrollback because it would slow down the process
@@ -108,6 +282,10 @@ local function insert_panes(root, panes)
 					nlines = pub.max_nlines
 				end
 				root.text = root.pane:get_lines_as_escapes(nlines)
+				local text_pi_restore = pub.pi_restore_metadata_from_text(root.text)
+				if text_pi_restore and not root.restore then
+					root.restore = text_pi_restore
+				end
 			end
 		end
 	end
