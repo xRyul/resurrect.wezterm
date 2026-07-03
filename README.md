@@ -1,3 +1,29 @@
+# resurrect.wezterm — Pi-aware fork
+
+This fork builds on the original `MLFlexer/resurrect.wezterm` plugin and keeps the upstream save/restore workflow, while adding restore metadata for panes that need more than plain text replay.
+
+## Differences from upstream main
+
+- Adds Pi-aware pane restore metadata. Saved panes can restore agent sessions with `pi --jump <session-id>:<leaf-id>` when matching runtime metadata is available.
+- Adds a fallback parser for Pi footer text in saved pane output, so older saved panes can still be restored when runtime metadata is missing.
+- Adds active shell-command restore metadata. Panes with tracked active commands can rerun the recorded command on restore.
+- Preserves upstream behavior as fallback: if no Pi or shell-command metadata is available, restore continues through the original alt-screen and visible-text paths.
+- Adds support for restoring custom tab background colors via `custom_background` metadata when the WezTerm config saves that field.
+- Keeps local-development reloads predictable by allowing configs to reload `resurrect.*` modules from a local checkout instead of stale plugin-cache modules.
+
+## Compatibility notes
+
+- This fork expects local runtime metadata producers for Pi/session restore and shell-command restore. Without those files, it behaves like upstream for pane restoration.
+- Saved state is still plaintext JSON and may contain terminal output, commands, paths, and other sensitive data.
+- Restoring active commands intentionally reruns commands. Do not restore untrusted state files.
+
+The original upstream README is preserved below for the base plugin documentation.
+
+<details>
+<summary>Original upstream README</summary>
+
+---
+
 > [!WARNING]
 > This project is archived and no longer maintained. 
 > I'm currently focusing on my PhD and don't find it interesting to work on this anymore. 
@@ -534,3 +560,5 @@ plaintext json files. Please be aware that the plugin will by default write the
 output of the shell among other things, which could contain secrets or other
 vulnerable data. If you do not want to store this as plaintext, then please use
 the provided documentation for encrypting state.
+
+</details>
