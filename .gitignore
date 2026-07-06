@@ -1,3 +1,5 @@
+# Runtime state written by resurrect.state_manager.write_current_state
+state/current_state
 state/current_state.txt
 # Compiled Lua sources
 luac.out
