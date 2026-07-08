@@ -1,6 +1,5 @@
 local wezterm = require("wezterm") --[[@as Wezterm]] --- this type cast invokes the LSP module for Wezterm
 local utils = require("resurrect.utils")
-local file_io = require("resurrect.file_io")
 local pub = {}
 
 ---@alias fmt_fun fun(label: string): string
@@ -59,93 +58,35 @@ local function find_json_files_recursive(base_path)
 	local suc, err
 
 	if utils.is_windows then
-		-- For Windows, use VBS for better performance and truly invisible execution
-		local temp_vbs = os.tmpname() .. ".vbs"
-		local temp_out = os.tmpname() .. ".txt"
+		-- Windows Script Host's FileSystemObject cannot reliably traverse WSL
+		-- UNC paths such as \\wsl.localhost\Ubuntu\..., so use PowerShell.
+		local quoted_base_path = "'" .. base_path:gsub("'", "''") .. "'"
+		local script = table.concat({
+			'$ErrorActionPreference = "Stop"',
+			'$base = ' .. quoted_base_path,
+			'if (Test-Path -Path $base) {',
+			'  Get-ChildItem -Path $base -Recurse -Filter *.json -File | ForEach-Object {',
+			'    ([DateTimeOffset]$_.LastWriteTime).ToUnixTimeSeconds().ToString() + " " + $_.FullName',
+			'  }',
+			'}',
+		}, "\n")
 
-		local vbs_script = string.format(
-			[[
-                Set fso = CreateObject("Scripting.FileSystemObject")
-                Set outFile = fso.CreateTextFile("%s", True)
-                
-                Sub ProcessFolder(folderPath)
-                    On Error Resume Next
-                    Set folder = fso.GetFolder(folderPath)
-                    If Err.Number <> 0 Then
-                        Exit Sub
-                    End If
-                    
-                    ' Process files in current folder
-                    For Each file in folder.Files
-                        If LCase(fso.GetExtensionName(file.Name)) = "json" Then
-                            epoch = DateDiff("s", "01/01/1970 00:00:00", file.DateLastModified)
-                            outFile.WriteLine(epoch & " " & file.Path)
-                        End If
-                    Next
-                    
-                    ' Process subfolders recursively
-                    For Each subFolder in folder.SubFolders
-                        ProcessFolder(subFolder.Path)
-                    Next
-                End Sub
-                
-                ProcessFolder("%s")
-                outFile.Close
-            ]],
-			temp_out:gsub("\\", "\\\\"),
-			base_path:gsub("\\", "\\\\")
-		)
-
-		-- Create a second VBS script that will run the first one invisibly
-		local launcher_vbs = os.tmpname() .. "_launcher.vbs"
-		local launcher_script = string.format(
-			[[
-                Set WshShell = CreateObject("WScript.Shell")
-                WshShell.Run "wscript.exe //nologo %s", 0, True
-            ]],
-			temp_vbs
-		)
-
-		-- Write the scripts
-		suc, err = file_io.write_file(temp_vbs, vbs_script)
-		if not suc then
-			wezterm.emit("resurrect.error", err)
-			return
-		end
-
-		suc, err = file_io.write_file(launcher_vbs, launcher_script)
-		if not suc then
-			wezterm.emit("resurrect.error", err)
-			os.remove(temp_vbs) -- by the time we are here the `temb_vbs` file already exists so we should clean up
-			return
-		end
-		-- Execute using launcher (completely hidden) without going through cmd.exe.
-		local run_ok, run_success, _run_stdout, run_stderr = pcall(wezterm.run_child_process, {
-			"wscript.exe",
-			"//nologo",
-			launcher_vbs,
+		local run_ok, run_success, run_stdout, run_stderr = pcall(wezterm.run_child_process, {
+			"powershell.exe",
+			"-NoProfile",
+			"-NonInteractive",
+			"-ExecutionPolicy",
+			"Bypass",
+			"-Command",
+			script,
 		})
+
 		if not run_ok or not run_success then
 			wezterm.emit("resurrect.error", tostring(run_stderr))
-			os.remove(temp_vbs)
-			os.remove(launcher_vbs)
-			os.remove(temp_out)
 			return
 		end
 
-		suc, stdout = file_io.read_file(temp_out)
-
-		-- Clean up temp files
-		os.remove(temp_vbs)
-		os.remove(launcher_vbs)
-		os.remove(temp_out)
-
-		if suc then
-			return stdout
-		else
-			wezterm.emit("resurrect.error", stdout)
-			return
-		end
+		return run_stdout
 	elseif utils.is_mac then
 		-- macOS recursive find command for JSON files
 		cmd = 'find "' .. base_path .. '" -type f -name "*.json" -print0 | xargs -0 stat -f "%m %N"'
@@ -191,6 +132,7 @@ local function insert_choices(stdout, opts)
 
 	-- Parse the stdout and construct the file table
 	for line in stdout:gmatch("[^\n]+") do
+		line = line:gsub("\r$", "")
 		local epoch, type, file = line:match("%s*(%d+)%s+.+[/\\]([^/\\]+)[/\\]([^/\\]+%.json)$")
 		-- epoch in this case represents the last modified date/time according to the OS
 		-- For Unix/POSIX Epoch is counted from January 1st, 1970 0 UTC
