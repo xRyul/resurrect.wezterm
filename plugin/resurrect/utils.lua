@@ -68,14 +68,33 @@ function utils.execute(cmd)
 	end
 end
 
+
+local function powershell_single_quote(value)
+  return "'" .. tostring(value):gsub("'", "''") .. "'"
+end
+
 -- Create the folder if it does not exist
 ---@param path string
 function utils.ensure_folder_exists(path)
-	if utils.is_windows then
-		os.execute('mkdir /p "' .. path:gsub("/", "\\" .. '"'))
-	else
-		os.execute('mkdir -p "' .. path .. '"')
-	end
+  if utils.is_windows then
+    local script = 'New-Item -ItemType Directory -Force -Path '
+      .. powershell_single_quote(path)
+      .. ' | Out-Null'
+    local ok, success, _stdout, stderr = pcall(wezterm.run_child_process, {
+      'powershell.exe',
+      '-NoProfile',
+      '-NonInteractive',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-Command',
+      script,
+    })
+    if not ok or not success then
+      wezterm.log_error('Failed to create directory: ' .. path .. ': ' .. tostring(stderr))
+    end
+  else
+    os.execute('mkdir -p "' .. path:gsub('"', '\\"') .. '"')
+  end
 end
 
 -- deep copy

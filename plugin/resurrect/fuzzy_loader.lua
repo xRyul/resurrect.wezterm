@@ -119,8 +119,19 @@ local function find_json_files_recursive(base_path)
 			os.remove(temp_vbs) -- by the time we are here the `temb_vbs` file already exists so we should clean up
 			return
 		end
-		-- Execute using launcher (completely hidden)
-		os.execute("wscript.exe //nologo " .. launcher_vbs)
+		-- Execute using launcher (completely hidden) without going through cmd.exe.
+		local run_ok, run_success, _run_stdout, run_stderr = pcall(wezterm.run_child_process, {
+			"wscript.exe",
+			"//nologo",
+			launcher_vbs,
+		})
+		if not run_ok or not run_success then
+			wezterm.emit("resurrect.error", tostring(run_stderr))
+			os.remove(temp_vbs)
+			os.remove(launcher_vbs)
+			os.remove(temp_out)
+			return
+		end
 
 		suc, stdout = file_io.read_file(temp_out)
 
