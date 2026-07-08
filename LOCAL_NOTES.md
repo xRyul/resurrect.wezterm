@@ -36,6 +36,8 @@ The TTY key removes a leading `/dev/` and replaces non-filename characters with 
 
 If the TTY registry is missing, restore falls back to parsing the latest Pi footer in saved pane text (`<session-id>:<leaf-id>`). This lets older saved workspaces recover Pi panes whose registry was not written before saving.
 
+On native Windows with WSL panes, WezTerm may not expose the WSL TTY to Lua. The fork therefore uses the configured WSL home/distro for registry checks when a TTY is available, and otherwise scans visible pane text for Pi's footer and saves only the `pi --jump` command.
+
 ## Shell command tracking
 
 Shell command restore expects an external shell hook to write active-command metadata into:

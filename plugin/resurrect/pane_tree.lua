@@ -13,8 +13,53 @@ pub.max_nlines = 3500
 ---@alias local_process_info {name: string, argv: string[], cwd: string, executable: string}
 ---@alias restore_metadata {type: "pi-jump"|"shell-command", command: string, sessionId?: string, leafId?: string, source?: string}
 
+local function non_empty(value)
+    if type(value) == "string" and value ~= "" then
+        return value
+    end
+    return nil
+end
+
+local function local_plugin_dir()
+    return non_empty(wezterm.GLOBAL.resurrect_local_plugin_dir) or non_empty(os.getenv("WEZTERM_RESURRECT_PLUGIN_DIR"))
+end
+
+local function split_windows_path(path)
+    local parts = {}
+    local normalized = tostring(path or ""):gsub("/", "\\")
+    for part in normalized:gmatch("[^\\]+") do
+        table.insert(parts, part)
+    end
+    return parts
+end
+
+local function wsl_home_from_plugin_dir()
+    local parts = split_windows_path(local_plugin_dir())
+    if #parts >= 4 and (parts[1] == "wsl.localhost" or parts[1] == "wsl$") and parts[3] == "home" then
+        return "\\\\" .. parts[1] .. "\\" .. parts[2] .. "\\home\\" .. parts[4]
+    end
+    return nil
+end
+
+local function wsl_distro_from_plugin_dir()
+    local parts = split_windows_path(local_plugin_dir())
+    if #parts >= 2 and (parts[1] == "wsl.localhost" or parts[1] == "wsl$") then
+        return parts[2]
+    end
+    return nil
+end
+
 local function home_dir()
-    return os.getenv("HOME") or ""
+    if utils.is_windows then
+        return non_empty(os.getenv("WEZTERM_RESURRECT_WSL_HOME"))
+            or non_empty(wezterm.GLOBAL.resurrect_wsl_home)
+            or wsl_home_from_plugin_dir()
+            or non_empty(os.getenv("USERPROFILE"))
+            or non_empty(os.getenv("HOME"))
+            or ""
+    end
+
+    return non_empty(os.getenv("HOME")) or ""
 end
 
 local function path_join(...)
@@ -45,6 +90,26 @@ end
 local function process_is_alive(pid)
     if type(pid) ~= "number" then
         return false
+    end
+
+    if utils.is_windows then
+        local distro = non_empty(os.getenv("WEZTERM_RESURRECT_WSL_DISTRO"))
+            or non_empty(wezterm.GLOBAL.resurrect_wsl_distro)
+            or wsl_distro_from_plugin_dir()
+        if not distro then
+            return false
+        end
+
+        local ok, success = pcall(wezterm.run_child_process, {
+            "wsl.exe",
+            "-d",
+            distro,
+            "--",
+            "sh",
+            "-lc",
+            "kill -0 " .. tostring(pid),
+        })
+        return ok and success == true
     end
 
     local ok, exit_type, code = os.execute("kill -0 " .. tostring(pid) .. " >/dev/null 2>&1")
@@ -115,6 +180,69 @@ local function get_pane_tty_name(pane)
         return nil
     end
     return tty
+end
+
+local function is_wsl_domain(domain)
+    return type(domain) == "string" and domain:match("^WSL:") ~= nil
+end
+
+local function pane_line_count(pane)
+    local ok, dimensions = pcall(function()
+        return pane:get_dimensions()
+    end)
+    if ok and type(dimensions) == "table" and type(dimensions.scrollback_rows) == "number" then
+        return math.min(math.max(dimensions.scrollback_rows, 200), pub.max_nlines)
+    end
+    return 200
+end
+
+local pane_text_methods = { "get_lines_as_escapes", "get_lines_as_text", "get_logical_lines_as_text" }
+
+local function read_pane_text_with_method(pane, method, nlines)
+    local fn = pane and pane[method]
+    if not fn then
+        return nil
+    end
+
+    local ok, text = pcall(function()
+        return fn(pane, nlines)
+    end)
+    if ok and type(text) == "string" and text ~= "" then
+        return text
+    end
+    return nil
+end
+
+local function pane_text_for_pi_detection(pane)
+    if not pane then
+        return nil
+    end
+
+    local nlines = pane_line_count(pane)
+    for _, method in ipairs(pane_text_methods) do
+        local text = read_pane_text_with_method(pane, method, nlines)
+        if text then
+            return text
+        end
+    end
+
+    return nil
+end
+
+local function pi_restore_metadata_from_pane_text(pane)
+    if not pane then
+        return nil
+    end
+
+    local nlines = pane_line_count(pane)
+    for _, method in ipairs(pane_text_methods) do
+        local restore = pub.pi_restore_metadata_from_text(read_pane_text_with_method(pane, method, nlines))
+        if restore then
+            return restore
+        end
+    end
+
+    return nil
 end
 
 local function pi_registry_path_for_tty(tty)
@@ -269,23 +397,40 @@ local function insert_panes(root, panes)
 			-- pane:inject_output() is unavailable for non-local domains,
 			-- only saving local scrollback because it would slow down the process
 			-- See: https://github.com/MLFlexer/resurrect.wezterm/issues/41
-			root.alt_screen_active = root.pane:is_alt_screen_active()
+			local ok_alt_screen, alt_screen_active = pcall(function()
+				return root.pane:is_alt_screen_active()
+			end)
+			root.alt_screen_active = ok_alt_screen and alt_screen_active == true
+
 			if root.alt_screen_active then
-				local process_info = root.pane:get_foreground_process_info()
-				process_info.children = nil
-				process_info.pid = nil
-				process_info.ppid = nil
-				root.process = process_info
-			else
-				local nlines = root.pane:get_dimensions().scrollback_rows
-				if nlines > pub.max_nlines then
-					nlines = pub.max_nlines
+				local ok_process, process_info = pcall(function()
+					return root.pane:get_foreground_process_info()
+				end)
+				if ok_process and type(process_info) == "table" then
+					process_info.children = nil
+					process_info.pid = nil
+					process_info.ppid = nil
+					root.process = process_info
+				else
+					root.alt_screen_active = false
 				end
-				root.text = root.pane:get_lines_as_escapes(nlines)
+			end
+
+			if not root.alt_screen_active then
+				root.text = pane_text_for_pi_detection(root.pane)
 				local text_pi_restore = pub.pi_restore_metadata_from_text(root.text)
+					or pi_restore_metadata_from_pane_text(root.pane)
 				if text_pi_restore and not root.restore then
 					root.restore = text_pi_restore
 				end
+			end
+		elseif is_wsl_domain(domain) and not root.restore then
+			-- Native Windows WezTerm cannot reliably report the WSL pane TTY,
+			-- so the TTY registry may be unreachable. Scan visible pane text for
+			-- Pi's footer and save only the jump command, not the scrollback.
+			local text_pi_restore = pi_restore_metadata_from_pane_text(root.pane)
+			if text_pi_restore then
+				root.restore = text_pi_restore
 			end
 		end
 	end
